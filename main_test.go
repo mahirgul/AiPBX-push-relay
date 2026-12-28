@@ -105,8 +105,8 @@ func TestRelayEndToEndApnsAndFcm(t *testing.T) {
 	cfg := Config{
 		TrustCFHeaders:        true,
 		ApnsKeyFile:           apnsPath,
-		ApnsKeyID:             "33844Q6HU4",
-		ApnsTeamID:            "46T57LD5D7",
+		ApnsKeyID:             "TESTKEY123",
+		ApnsTeamID:            "TESTTEAM12",
 		ApnsBundleID:          "mhrgl.AiPBX.bid",
 		ApnsEnv:               "production",
 		ApnsHost:              apnsMock.URL,
@@ -145,7 +145,7 @@ func TestRelayEndToEndApnsAndFcm(t *testing.T) {
 	// 2. /v1/config exposes only public fields
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/config", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"project_id":"test-project"`) || strings.Contains(rec.Body.String(), "33844Q6HU4") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"project_id":"test-project"`) || strings.Contains(rec.Body.String(), "TESTKEY123") {
 		t.Fatalf("/v1/config failed or leaked keyID: %d %s", rec.Code, rec.Body.String())
 	}
 
