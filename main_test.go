@@ -220,4 +220,42 @@ func TestRelayEndToEndApnsAndFcm(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("Invalid APNs token should be 400, got %d", rec.Code)
 	}
+
+	// 8. External inbox APNs payload uses EXTERNAL_MESSAGE category, thread-id, and no collapse-id
+	headers, rawBody, err := apnsClient.buildPayload(map[string]string{
+		"action":             "new_message",
+		"title":              "WhatsApp",
+		"body":               "Jane: Hello",
+		"conversation_id":    "77",
+		"system_event":       "app_notice",
+		"external_channel":   "whatsapp",
+		"external_thread_id": "42",
+	}, false)
+	if err != nil {
+		t.Fatalf("buildPayload external: %v", err)
+	}
+	if _, hasCollapse := headers["apns-collapse-id"]; hasCollapse {
+		t.Fatalf("external inbox push should not set apns-collapse-id: %v", headers)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(rawBody, &parsed); err != nil {
+		t.Fatalf("unmarshal apns body: %v", err)
+	}
+	aps := parsed["aps"].(map[string]any)
+	if aps["category"] != "EXTERNAL_MESSAGE" || aps["thread-id"] != "ext_whatsapp_42" {
+		t.Fatalf("unexpected external aps: %v", aps)
+	}
+	if parsed["external_channel"] != "whatsapp" || parsed["external_thread_id"] != "42" {
+		t.Fatalf("missing external deep-link keys: %v", parsed)
+	}
+
+	// 9. UTF-8 rune-safe truncation never splits multi-byte characters
+	trStr := strings.Repeat("şğüöçı🙂", 100)
+	clipped := truncateUTF8Bytes(trStr, 15)
+	if len(clipped) > 15 || !strings.HasPrefix(trStr, clipped) {
+		t.Fatalf("truncateUTF8Bytes invalid clip: len=%d", len(clipped))
+	}
+	if !json.Valid([]byte(`"` + clipped + `"`)) {
+		t.Fatalf("truncateUTF8Bytes produced invalid UTF-8 JSON")
+	}
 }

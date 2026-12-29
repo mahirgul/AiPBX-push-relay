@@ -29,6 +29,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -54,7 +55,24 @@ var (
 	reFcmToken   = regexp.MustCompile(`^[A-Za-z0-9_:\-\.]{32,512}$`)
 	rePayloadKey = regexp.MustCompile(`^[a-zA-Z0-9_]{1,40}$`)
 	reAction     = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,40}$`)
+	reApnsThread = regexp.MustCompile(`[^a-zA-Z0-9._:-]`)
 )
+
+func sanitizeApnsThreadPart(s string) string {
+	return reApnsThread.ReplaceAllString(s, "_")
+}
+
+// truncateUTF8Bytes clips s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
 
 // Config holds relay runtime settings loaded from environment variables.
 type Config struct {
@@ -359,14 +377,42 @@ func (c *ApnsClient) buildPayload(payload map[string]string, voip bool) (map[str
 		}
 		aps["alert"] = map[string]string{"title": title, "body": body}
 
-		if convIDStr := payload["conversation_id"]; convIDStr != "" {
-			if convID, err := strconv.Atoi(convIDStr); err == nil && convID > 0 {
-				aps["category"] = "CHAT_MESSAGE"
-				aps["thread-id"] = "conv_" + strconv.Itoa(convID)
-				headers["apns-collapse-id"] = "chat_" + strconv.Itoa(convID)
-				out["conversation_id"] = convID
-				out["chat_title"] = title
+		extChannel := strings.TrimSpace(payload["external_channel"])
+		extThreadID := strings.TrimSpace(payload["external_thread_id"])
+		if action == "external_message" {
+			if extChannel == "" {
+				extChannel = strings.TrimSpace(payload["channel"])
 			}
+			if extThreadID == "" {
+				extThreadID = strings.TrimSpace(payload["thread_id"])
+			}
+		}
+		systemEvent := strings.TrimSpace(payload["system_event"])
+
+		convID := 0
+		if convIDStr := payload["conversation_id"]; convIDStr != "" {
+			if parsed, err := strconv.Atoi(convIDStr); err == nil && parsed > 0 {
+				convID = parsed
+			}
+		}
+
+		if extChannel != "" && extThreadID != "" {
+			aps["category"] = "EXTERNAL_MESSAGE"
+			aps["thread-id"] = "ext_" + sanitizeApnsThreadPart(extChannel+"_"+extThreadID)
+			out["external_channel"] = extChannel
+			out["external_thread_id"] = extThreadID
+			if convID > 0 {
+				out["conversation_id"] = convID
+			}
+			out["chat_title"] = title
+		} else if convID > 0 {
+			if systemEvent != "app_notice" {
+				aps["category"] = "CHAT_MESSAGE"
+			}
+			aps["thread-id"] = "conv_" + strconv.Itoa(convID)
+			headers["apns-collapse-id"] = "chat_" + strconv.Itoa(convID)
+			out["conversation_id"] = convID
+			out["chat_title"] = title
 		}
 		out["aps"] = aps
 	}
@@ -850,9 +896,7 @@ func sanitizePayload(raw map[string]any) (map[string]string, error) {
 		if k == "body" {
 			limit = maxBodyValueLen
 		}
-		if len(str) > limit {
-			str = str[:limit]
-		}
+		str = truncateUTF8Bytes(str, limit)
 		clean[k] = str
 	}
 	if act := clean["action"]; act != "" && !reAction.MatchString(act) {
