@@ -270,13 +270,12 @@ func newApnsClient(cfg Config) (*ApnsClient, error) {
 		return nil, errors.New("APNs key is not an ECDSA key")
 	}
 
-	transport := &http.Transport{
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        64,
-		MaxIdleConnsPerHost: 32,
-		IdleConnTimeout:     5 * time.Minute,
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
-	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ForceAttemptHTTP2 = true
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 5 * time.Minute
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 
 	return &ApnsClient{
 		key:      ecKey,
@@ -517,6 +516,7 @@ type FcmClient struct {
 	httpClient  *http.Client
 
 	mu          sync.Mutex
+	refreshMu   sync.Mutex
 	accessToken string
 	tokenExpiry time.Time
 }
@@ -566,13 +566,12 @@ func newFcmClient(cfg Config) (*FcmClient, error) {
 		tokenURL = sa.TokenURI
 	}
 
-	transport := &http.Transport{
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        64,
-		MaxIdleConnsPerHost: 32,
-		IdleConnTimeout:     5 * time.Minute,
-		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
-	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ForceAttemptHTTP2 = true
+	transport.MaxIdleConns = 64
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 5 * time.Minute
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
 
 	return &FcmClient{
 		key:         rsaKey,
@@ -609,6 +608,17 @@ func signRS256JWT(key *rsa.PrivateKey, clientEmail, tokenURL string, now time.Ti
 }
 
 func (c *FcmClient) getAccessToken(ctx context.Context, forceRefresh bool) (string, error) {
+	c.mu.Lock()
+	if !forceRefresh && c.accessToken != "" && time.Now().Add(5*time.Minute).Before(c.tokenExpiry) {
+		tok := c.accessToken
+		c.mu.Unlock()
+		return tok, nil
+	}
+	c.mu.Unlock()
+
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
 	c.mu.Lock()
 	if !forceRefresh && c.accessToken != "" && time.Now().Add(5*time.Minute).Before(c.tokenExpiry) {
 		tok := c.accessToken
@@ -791,6 +801,38 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// Published Cloudflare proxy IPv4/IPv6 ranges: CF-Connecting-IP is only trusted
+// when Apache's PROXY-protocol-derived X-Real-IP falls inside one of these networks.
+var cloudflareProxyNets = func() []*net.IPNet {
+	cidrs := []string{
+		"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+		"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+		"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+		"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+		"2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+		"2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+	}
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		if _, n, err := net.ParseCIDR(c); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}()
+
+func isCloudflareProxy(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	for _, n := range cloudflareProxyNets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *RelayServer) clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -798,11 +840,16 @@ func (s *RelayServer) clientIP(r *http.Request) string {
 	}
 	ip := net.ParseIP(host)
 	if s.cfg.TrustCFHeaders && ip != nil && ip.IsLoopback() {
-		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); net.ParseIP(cf) != nil {
-			return cf
-		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xri) != nil {
-			return xri
+		xriStr := strings.TrimSpace(r.Header.Get("X-Real-IP"))
+		xri := net.ParseIP(xriStr)
+		if xri != nil {
+			// Only trust CF-Connecting-IP if Apache's verified peer IP is a Cloudflare proxy edge.
+			if isCloudflareProxy(xri) {
+				if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); net.ParseIP(cf) != nil {
+					return cf
+				}
+			}
+			return xriStr
 		}
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			first := strings.TrimSpace(strings.Split(xff, ",")[0])
@@ -880,7 +927,7 @@ func sanitizePayload(raw map[string]any) (map[string]string, error) {
 		case string:
 			str = val
 		case float64:
-			if val == math.Trunc(val) {
+			if val == math.Trunc(val) && val >= float64(math.MinInt64) && val < float64(math.MaxInt64) {
 				str = strconv.FormatInt(int64(val), 10)
 			} else {
 				str = strconv.FormatFloat(val, 'f', -1, 64)
@@ -957,6 +1004,7 @@ func (s *RelayServer) handlePush(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, PushResult{Success: false, Platform: "apns", Error: "BadDeviceToken", Message: "Invalid APNs device token format"})
 			return
 		}
+		token = strings.ToLower(token)
 	case "fcm":
 		if s.fcm == nil {
 			writeJSON(w, http.StatusServiceUnavailable, PushResult{Success: false, Platform: "fcm", Error: "NOT_CONFIGURED", Message: "FCM relay channel is not configured"})

@@ -259,3 +259,74 @@ func TestRelayEndToEndApnsAndFcm(t *testing.T) {
 		t.Fatalf("truncateUTF8Bytes produced invalid UTF-8 JSON")
 	}
 }
+
+func TestRelayRateLimitHardening(t *testing.T) {
+	apnsPath, fcmPath := createTestKeys(t)
+	apnsMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apnsMock.Close()
+
+	cfg := Config{
+		TrustCFHeaders:        true,
+		ApnsKeyFile:           apnsPath,
+		ApnsKeyID:             "TESTKEY123",
+		ApnsTeamID:            "TESTTEAM99",
+		ApnsBundleID:          "mhrgl.AiPBX.bid",
+		ApnsEnv:               "production",
+		ApnsHost:              apnsMock.URL,
+		FcmServiceAccountFile: fcmPath,
+		FcmProjectID:          "test-project",
+		RateIPPerMin:          180,
+		RateIPBurst:           60,
+		RateTokenPerMin:       1,
+		RateTokenBurst:        1,
+		RateGlobalPerMin:      6000,
+		RateGlobalBurst:       1000,
+	}
+	apnsClient, err := newApnsClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newRelayServer(cfg, apnsClient, nil)
+	handler := srv.routes()
+
+	// Mixed-case APNs tokens for the same device must share a single tokenLimiter bucket.
+	tokLower := strings.Repeat("a", 64)
+	tokUpper := strings.Repeat("A", 64)
+	for i, tok := range []string{tokLower, tokUpper} {
+		body, _ := json.Marshal(map[string]any{
+			"platform": "apns",
+			"token":    tok,
+			"payload":  map[string]any{"action": "test_push", "title": "Test"},
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v1/push", bytes.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
+		handler.ServeHTTP(rec, req)
+		if i == 0 && rec.Code != http.StatusOK {
+			t.Fatalf("first push expected 200, got %d", rec.Code)
+		}
+		if i == 1 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("uppercase variant of same APNs token must hit 429, got %d", rec.Code)
+		}
+	}
+
+	// Direct origin hit with spoofed CF-Connecting-IP must ignore CF-Connecting-IP.
+	spoofReq := httptest.NewRequest(http.MethodPost, "/v1/push", nil)
+	spoofReq.RemoteAddr = "127.0.0.1:44321"
+	spoofReq.Header.Set("X-Real-IP", "203.0.113.55")
+	spoofReq.Header.Set("CF-Connecting-IP", "198.51.100.99")
+	if got := srv.clientIP(spoofReq); got != "203.0.113.55" {
+		t.Fatalf("spoofed CF-Connecting-IP must be ignored, got %q", got)
+	}
+
+	// Request arriving from a real Cloudflare edge IP must honor CF-Connecting-IP.
+	cfReq := httptest.NewRequest(http.MethodPost, "/v1/push", nil)
+	cfReq.RemoteAddr = "127.0.0.1:44322"
+	cfReq.Header.Set("X-Real-IP", "173.245.48.10")
+	cfReq.Header.Set("CF-Connecting-IP", "198.51.100.77")
+	if got := srv.clientIP(cfReq); got != "198.51.100.77" {
+		t.Fatalf("Cloudflare edge X-Real-IP should honor CF-Connecting-IP, got %q", got)
+	}
+}
