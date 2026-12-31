@@ -375,6 +375,11 @@ func (c *ApnsClient) buildPayload(payload map[string]string, voip bool) (map[str
 			headers["apns-expiration"] = strconv.FormatInt(time.Now().Unix()+30, 10)
 		}
 		aps["alert"] = map[string]string{"title": title, "body": body}
+		if badgeStr := strings.TrimSpace(payload["badge"]); badgeStr != "" {
+			if badge, err := strconv.Atoi(badgeStr); err == nil && badge >= 0 && badge <= 99999 {
+				aps["badge"] = badge
+			}
+		}
 
 		extChannel := strings.TrimSpace(payload["external_channel"])
 		extThreadID := strings.TrimSpace(payload["external_thread_id"])

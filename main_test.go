@@ -221,11 +221,12 @@ func TestRelayEndToEndApnsAndFcm(t *testing.T) {
 		t.Fatalf("Invalid APNs token should be 400, got %d", rec.Code)
 	}
 
-	// 8. External inbox APNs payload uses EXTERNAL_MESSAGE category, thread-id, and no collapse-id
+	// 8. External inbox APNs payload uses EXTERNAL_MESSAGE category, thread-id, badge, and no collapse-id
 	headers, rawBody, err := apnsClient.buildPayload(map[string]string{
 		"action":             "new_message",
 		"title":              "WhatsApp",
 		"body":               "Jane: Hello",
+		"badge":              "4",
 		"conversation_id":    "77",
 		"system_event":       "app_notice",
 		"external_channel":   "whatsapp",
@@ -245,8 +246,39 @@ func TestRelayEndToEndApnsAndFcm(t *testing.T) {
 	if aps["category"] != "EXTERNAL_MESSAGE" || aps["thread-id"] != "ext_whatsapp_42" {
 		t.Fatalf("unexpected external aps: %v", aps)
 	}
+	if aps["badge"] != float64(4) {
+		t.Fatalf("expected aps.badge=4, got %v", aps["badge"])
+	}
 	if parsed["external_channel"] != "whatsapp" || parsed["external_thread_id"] != "42" {
 		t.Fatalf("missing external deep-link keys: %v", parsed)
+	}
+
+	// 8b. Invalid / negative badge values are ignored; VoIP pushes never carry aps.badge
+	_, badBadgeBody, err := apnsClient.buildPayload(map[string]string{
+		"action": "new_message",
+		"title":  "Hi",
+		"body":   "Test",
+		"badge":  "-2",
+	}, false)
+	if err != nil {
+		t.Fatalf("buildPayload bad badge: %v", err)
+	}
+	var badParsed map[string]any
+	_ = json.Unmarshal(badBadgeBody, &badParsed)
+	if _, hasBadge := badParsed["aps"].(map[string]any)["badge"]; hasBadge {
+		t.Fatalf("negative badge must be omitted from aps: %v", badParsed["aps"])
+	}
+	_, voipBadgeBody, err := apnsClient.buildPayload(map[string]string{
+		"action": "incoming_call",
+		"badge":  "5",
+	}, true)
+	if err != nil {
+		t.Fatalf("buildPayload voip badge: %v", err)
+	}
+	var voipParsed map[string]any
+	_ = json.Unmarshal(voipBadgeBody, &voipParsed)
+	if len(voipParsed["aps"].(map[string]any)) != 0 {
+		t.Fatalf("VoIP aps must stay empty even if badge is passed: %v", voipParsed["aps"])
 	}
 
 	// 9. UTF-8 rune-safe truncation never splits multi-byte characters
