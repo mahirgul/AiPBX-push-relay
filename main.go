@@ -524,6 +524,7 @@ type FcmClient struct {
 	refreshMu   sync.Mutex
 	accessToken string
 	tokenExpiry time.Time
+	tokenEpoch  uint64
 }
 
 func newFcmClient(cfg Config) (*FcmClient, error) {
@@ -612,12 +613,12 @@ func signRS256JWT(key *rsa.PrivateKey, clientEmail, tokenURL string, now time.Ti
 	return input + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-func (c *FcmClient) getAccessToken(ctx context.Context, forceRefresh bool) (string, error) {
+func (c *FcmClient) getAccessToken(ctx context.Context, failedEpoch uint64) (string, uint64, error) {
 	c.mu.Lock()
-	if !forceRefresh && c.accessToken != "" && time.Now().Add(5*time.Minute).Before(c.tokenExpiry) {
-		tok := c.accessToken
+	if c.accessToken != "" && c.tokenEpoch > failedEpoch && time.Now().Add(5*time.Minute).Before(c.tokenExpiry) {
+		tok, epoch := c.accessToken, c.tokenEpoch
 		c.mu.Unlock()
-		return tok, nil
+		return tok, epoch, nil
 	}
 	c.mu.Unlock()
 
@@ -625,16 +626,16 @@ func (c *FcmClient) getAccessToken(ctx context.Context, forceRefresh bool) (stri
 	defer c.refreshMu.Unlock()
 
 	c.mu.Lock()
-	if !forceRefresh && c.accessToken != "" && time.Now().Add(5*time.Minute).Before(c.tokenExpiry) {
-		tok := c.accessToken
+	if c.accessToken != "" && c.tokenEpoch > failedEpoch && time.Now().Add(5*time.Minute).Before(c.tokenExpiry) {
+		tok, epoch := c.accessToken, c.tokenEpoch
 		c.mu.Unlock()
-		return tok, nil
+		return tok, epoch, nil
 	}
 	c.mu.Unlock()
 
 	assertion, err := signRS256JWT(c.key, c.clientEmail, c.tokenURL, time.Now())
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	form := url.Values{}
@@ -643,26 +644,26 @@ func (c *FcmClient) getAccessToken(ctx context.Context, forceRefresh bool) (stri
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.tokenURL, strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	req.Header.Set("content-type", "application/x-www-form-urlencoded")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 	resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("oauth token endpoint HTTP %d", resp.StatusCode)
+		return "", 0, fmt.Errorf("oauth token endpoint HTTP %d", resp.StatusCode)
 	}
 	var tokResp struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int    `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &tokResp); err != nil || tokResp.AccessToken == "" {
-		return "", errors.New("invalid oauth token response")
+		return "", 0, errors.New("invalid oauth token response")
 	}
 	ttl := time.Duration(tokResp.ExpiresIn) * time.Second
 	if ttl < 2*time.Minute {
@@ -672,8 +673,10 @@ func (c *FcmClient) getAccessToken(ctx context.Context, forceRefresh bool) (stri
 	c.mu.Lock()
 	c.accessToken = tokResp.AccessToken
 	c.tokenExpiry = time.Now().Add(ttl)
+	c.tokenEpoch++
+	epoch := c.tokenEpoch
 	c.mu.Unlock()
-	return tokResp.AccessToken, nil
+	return tokResp.AccessToken, epoch, nil
 }
 
 func (c *FcmClient) Send(ctx context.Context, token string, payload map[string]string) PushResult {
@@ -702,8 +705,9 @@ func (c *FcmClient) Send(ctx context.Context, token string, payload map[string]s
 	}
 
 	endpoint := fmt.Sprintf("%s/%s/messages:send", c.sendBase, c.projectID)
+	var failedEpoch uint64
 	for attempt := 0; attempt < 2; attempt++ {
-		accessTok, err := c.getAccessToken(ctx, attempt > 0)
+		accessTok, tokEpoch, err := c.getAccessToken(ctx, failedEpoch)
 		if err != nil {
 			return PushResult{Success: false, Platform: "fcm", Error: "OAUTH_FAILED", Message: "FCM OAuth failed", StatusCode: http.StatusBadGateway}
 		}
@@ -726,6 +730,7 @@ func (c *FcmClient) Send(ctx context.Context, token string, payload map[string]s
 			return PushResult{Success: true, Platform: "fcm", Message: "FCM message delivered successfully.", StatusCode: http.StatusOK}
 		}
 		if attempt == 0 && resp.StatusCode == http.StatusUnauthorized {
+			failedEpoch = tokEpoch
 			continue
 		}
 
@@ -856,10 +861,21 @@ func (s *RelayServer) clientIP(r *http.Request) string {
 			}
 			return xriStr
 		}
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
-			if net.ParseIP(first) != nil {
-				return first
+		// When X-Real-IP is absent, use the rightmost non-empty X-Forwarded-For entry
+		// (the hop appended by the trusted reverse proxy) rather than the spoofable leftmost value.
+		if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+			for i := len(xffVals) - 1; i >= 0; i-- {
+				parts := strings.Split(xffVals[i], ",")
+				for j := len(parts) - 1; j >= 0; j-- {
+					last := strings.TrimSpace(parts[j])
+					if last == "" {
+						continue
+					}
+					if net.ParseIP(last) != nil {
+						return last
+					}
+					return host
+				}
 			}
 		}
 	}

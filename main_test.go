@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -9,12 +10,16 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func createTestKeys(t *testing.T) (string, string) {
@@ -360,5 +365,120 @@ func TestRelayRateLimitHardening(t *testing.T) {
 	cfReq.Header.Set("CF-Connecting-IP", "198.51.100.77")
 	if got := srv.clientIP(cfReq); got != "198.51.100.77" {
 		t.Fatalf("Cloudflare edge X-Real-IP should honor CF-Connecting-IP, got %q", got)
+	}
+
+	// Without X-Real-IP, spoofed multi-hop X-Forwarded-For must use the rightmost non-empty IP.
+	xffReq := httptest.NewRequest(http.MethodPost, "/v1/push", nil)
+	xffReq.RemoteAddr = "127.0.0.1:44323"
+	xffReq.Header.Set("X-Forwarded-For", "198.51.100.1, 192.0.2.2, 203.0.113.42, ")
+	if got := srv.clientIP(xffReq); got != "203.0.113.42" {
+		t.Fatalf("X-Forwarded-For must pick rightmost non-empty IP, got %q", got)
+	}
+
+	// Multiple X-Forwarded-For header lines must also resolve the rightmost non-empty entry.
+	xffMultiReq := httptest.NewRequest(http.MethodPost, "/v1/push", nil)
+	xffMultiReq.RemoteAddr = "127.0.0.1:44324"
+	xffMultiReq.Header.Add("X-Forwarded-For", "198.51.100.1")
+	xffMultiReq.Header.Add("X-Forwarded-For", "203.0.113.88")
+	if got := srv.clientIP(xffMultiReq); got != "203.0.113.88" {
+		t.Fatalf("multi-header X-Forwarded-For must pick rightmost IP, got %q", got)
+	}
+
+	// Malformed rightmost X-Forwarded-For hop must not fall back to a spoofed leftmost IP.
+	xffBadReq := httptest.NewRequest(http.MethodPost, "/v1/push", nil)
+	xffBadReq.RemoteAddr = "127.0.0.1:44325"
+	xffBadReq.Header.Set("X-Forwarded-For", "198.51.100.1, not-an-ip")
+	if got := srv.clientIP(xffBadReq); got != "127.0.0.1" {
+		t.Fatalf("malformed rightmost X-Forwarded-For must fall back to RemoteAddr host, got %q", got)
+	}
+}
+
+func TestFcmOAuth401ConcurrentRefreshDedup(t *testing.T) {
+	_, fcmPath := createTestKeys(t)
+
+	const workers = 8
+	var oauthCalls atomic.Int32
+	oauthMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := oauthCalls.Add(1)
+		if n == 2 {
+			// Hold the first 401-triggered refresh briefly so sibling goroutines contend on refreshMu.
+			time.Sleep(30 * time.Millisecond)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"tok-%d","expires_in":3600}`, n)
+	}))
+	defer oauthMock.Close()
+
+	var revoked atomic.Bool
+	var seen401 atomic.Int32
+	allSaw401 := make(chan struct{})
+	var closeOnce sync.Once
+
+	fcmMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("authorization")
+		if auth == "Bearer tok-1" && revoked.Load() {
+			if seen401.Add(1) == workers {
+				closeOnce.Do(func() { close(allSaw401) })
+			}
+			select {
+			case <-allSaw401:
+			case <-time.After(3 * time.Second):
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"status":"UNAUTHENTICATED"}}`))
+			return
+		}
+		if auth == "Bearer tok-1" || auth == "Bearer tok-2" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"name":"projects/test-project/messages/ok"}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer fcmMock.Close()
+
+	cfg := Config{
+		FcmServiceAccountFile: fcmPath,
+		FcmProjectID:          "test-project",
+		FcmTokenURL:           oauthMock.URL,
+		FcmSendBase:           fcmMock.URL,
+	}
+	fcmClient, err := newFcmClient(cfg)
+	if err != nil {
+		t.Fatalf("newFcmClient: %v", err)
+	}
+
+	tok := strings.Repeat("f", 40)
+	payload := map[string]string{"action": "incoming_call", "caller_id": "1001"}
+
+	// Prime the token cache with tok-1.
+	res := fcmClient.Send(context.Background(), tok, payload)
+	if !res.Success {
+		t.Fatalf("initial Send failed: %+v", res)
+	}
+	if got := oauthCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 initial OAuth call, got %d", got)
+	}
+
+	// Revoke tok-1 and trigger concurrent 401 responses across all workers.
+	revoked.Store(true)
+	var wg sync.WaitGroup
+	results := make([]PushResult, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = fcmClient.Send(context.Background(), tok, payload)
+		}(i)
+	}
+	wg.Wait()
+
+	for i, r := range results {
+		if !r.Success {
+			t.Fatalf("worker %d Send failed after 401 refresh: %+v", i, r)
+		}
+	}
+	if got := oauthCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 total OAuth calls (1 initial + 1 deduplicated refresh), got %d", got)
 	}
 }
